@@ -1,15 +1,19 @@
-import json
-import os
-import re
-from pathlib import Path
-from typing import Any, Literal, Union
+import json # to read JSON config files
+import os   # talking to operanting system reading env variables
+import re  # using regular expressions to substitute env variables in config strings 
+from pathlib import Path # for handling file paths in a cross-platform way
+from typing import Any, Literal, Union # for type annotations
+# what is type annotations? It's a way to specify the expected types of variables, function parameters, and return values in Python. 
+# It helps with code readability and can catch type-related errors during development.
 
-from dotenv import load_dotenv
-from fastmcp.mcp_config import (
+
+from dotenv import load_dotenv # to load environment variables from .env files so api keys arent exposed 
+from fastmcp.mcp_config import ( # setting up different types of configuration for mcp servers so the agent can communicate with MCP servers either remote or studio
     RemoteMCPServer,
     StdioMCPServer,
 )
-from pydantic import BaseModel
+
+from pydantic import BaseModel # explain in simple non technical terms Pydantic is a Python library that helps you define and validate data models. It allows you to create classes that represent the structure of your data, and it automatically checks that the data you provide matches the expected types and formats. This can help catch errors early and make your code more robust. In this code, we're using Pydantic's BaseModel to define a Config class that will hold our configuration settings for the agent.
 
 from agent.messaging.models import MessagingConfig
 

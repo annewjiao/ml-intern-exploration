@@ -14,8 +14,10 @@ from mcp.types import EmbeddedResource, ImageContent, TextContent
 
 from agent.config import MCPServerConfig
 from agent.tools.dataset_tools import (
-    HF_INSPECT_DATASET_TOOL_SPEC,
-    hf_inspect_dataset_handler,
+  #  HF_INSPECT_DATASET_TOOL_SPEC,
+    LOCAL_INSPECT_DATASET_TOOL_SPEC,
+ #   hf_inspect_dataset_handler,
+    inspect_local_dataset_handler
 )
 from agent.tools.docs_tools import (
     EXPLORE_HF_DOCS_TOOL_SPEC,
@@ -328,11 +330,18 @@ def create_builtin_tools(local_mode: bool = False) -> list[ToolSpec]:
             handler=web_search_handler,
         ),
         # Dataset inspection tool (unified)
+        # ToolSpec(
+        #     name=HF_INSPECT_DATASET_TOOL_SPEC["name"],
+        #     description=HF_INSPECT_DATASET_TOOL_SPEC["description"],
+        #     parameters=HF_INSPECT_DATASET_TOOL_SPEC["parameters"],
+        #     handler=hf_inspect_dataset_handler,
+        # ),
+        # Local dataset inspection tool
         ToolSpec(
-            name=HF_INSPECT_DATASET_TOOL_SPEC["name"],
-            description=HF_INSPECT_DATASET_TOOL_SPEC["description"],
-            parameters=HF_INSPECT_DATASET_TOOL_SPEC["parameters"],
-            handler=hf_inspect_dataset_handler,
+            name=LOCAL_INSPECT_DATASET_TOOL_SPEC["name"],
+            description=LOCAL_INSPECT_DATASET_TOOL_SPEC["description"],
+            parameters=LOCAL_INSPECT_DATASET_TOOL_SPEC["parameters"],
+            handler=inspect_local_dataset_handler,
         ),
         # Planning and job management tools
         ToolSpec(

@@ -4,7 +4,9 @@ Hugging Face tools for the agent
 
 from agent.tools.dataset_tools import (
     HF_INSPECT_DATASET_TOOL_SPEC,
+    LOCAL_INSPECT_DATASET_TOOL_SPEC,
     hf_inspect_dataset_handler,
+    inspect_local_dataset_handler,
 )
 from agent.tools.github_find_examples import (
     GITHUB_FIND_EXAMPLES_TOOL_SPEC,
@@ -36,7 +38,9 @@ __all__ = [
     "GITHUB_SEARCH_CODE_TOOL_SPEC",
     "github_search_code_handler",
     "HF_INSPECT_DATASET_TOOL_SPEC",
+    "LOCAL_INSPECT_DATASET_TOOL_SPEC",
     "hf_inspect_dataset_handler",
+    "inspect_local_dataset_handler",
     "WEB_SEARCH_TOOL_SPEC",
     "web_search_handler",
 ]

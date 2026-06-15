@@ -5,12 +5,12 @@ Combines /is-valid, /splits, /info, /first-rows, and /parquet endpoints
 to provide everything needed for ML tasks in a single tool call.
 """
 
-import asyncio
+import asyncio # for concurrency without threads 
 from typing import Any, TypedDict
 
 import httpx
 
-from agent.tools.types import ToolResult
+from agent.tools.types import ToolResult # new type for structured tool results
 
 BASE_URL = "https://datasets-server.huggingface.co"
 
@@ -18,6 +18,9 @@ BASE_URL = "https://datasets-server.huggingface.co"
 MAX_SAMPLE_VALUE_LEN = 150
 
 
+# use to make types easier to understand and catch bugs
+# example: name: str means the name variable should be a string, and if you try to assign a number to it, you'll get an error. 
+#This helps catch mistakes early and makes the code easier to read and maintain.
 class SplitConfig(TypedDict):
     """Typed representation of a dataset config and its splits."""
 
@@ -25,13 +28,17 @@ class SplitConfig(TypedDict):
     splits: list[str]
 
 
+# what does this do in simple terms? This function generates the appropriate HTTP headers 
+# for API requests, including an Authorization header if a token is provided. If no token is given, 
+# it returns an empty dictionary, meaning no special headers will be included in the request. 
+# This is useful for accessing private or gated datasets that require authentication.
 def _get_headers(token: str | None = None) -> dict:
     """Get auth headers for private/gated datasets"""
     if token:
         return {"Authorization": f"Bearer {token}"}
     return {}
 
-
+# async = function can be stopped and resumed so other code can run so its not slow
 async def inspect_dataset(
     dataset: str,
     config: str | None = None,
@@ -49,23 +56,28 @@ async def inspect_dataset(
 
     async with httpx.AsyncClient(timeout=15, headers=headers) as client:
         # Phase 1: Parallel calls for structure info (no dependencies)
+
+        # sending three request to HF dataset to ask info about dataset 
         is_valid_task = client.get(f"{BASE_URL}/is-valid", params={"dataset": dataset})
         splits_task = client.get(f"{BASE_URL}/splits", params={"dataset": dataset})
         parquet_task = client.get(f"{BASE_URL}/parquet", params={"dataset": dataset})
 
         results = await asyncio.gather(
-            is_valid_task,
-            splits_task,
-            parquet_task,
+            is_valid_task, # does this dataset exist and is it valid
+            splits_task, # what config and training splits does it have (important for knowing what to specify in training code and what data is available)
+            parquet_task, # what files does this dataset have in parquet format (important for knowing if its compatible with HF libraries and can be loaded efficiently)
             return_exceptions=True,
         )
+        # results ends up as a list of 3 items: [is_valid_response, splits_response, parquet_response]
+
 
         # Process is-valid
+        # if first result succeed then parse response as json
         if not isinstance(results[0], Exception):
             try:
                 output_parts.append(_format_status(results[0].json()))
             except Exception as e:
-                errors.append(f"is-valid: {e}")
+                errors.append(f"is-valid: {e}") # collect errors in in errors instead of crashing all, so partial info can still have
 
         # Process splits and auto-detect config/split
         configs = []
@@ -73,6 +85,7 @@ async def inspect_dataset(
             try:
                 splits_data = results[1].json()
                 configs = _extract_configs(splits_data)
+                # if user did not specify config/split, auto-detect from first config/split in the list (most common/default one)
                 if not config:
                     config = configs[0]["name"] if configs else "default"
                 if not split:
@@ -87,6 +100,7 @@ async def inspect_dataset(
             split = "train"
 
         # Process parquet (will be added at the end)
+
         parquet_section = None
         if not isinstance(results[2], Exception):
             try:
@@ -281,7 +295,6 @@ def _format_messages_structure(messages_data: Any) -> str | None:
         role = msg.get("role", "")
         if role:
             roles_seen.add(role)
-
         if "tool_calls" in msg or "function_call" in msg:
             has_tool_calls = True
         if role in ("tool", "function") or msg.get("tool_call_id"):
@@ -381,6 +394,144 @@ def _format_parquet_files(data: dict, max_rows: int = 10) -> str | None:
     if total_groups > shown:
         lines.append(f"- ... (_showing {shown} of {total_groups} parquet groups_)")
     return "\n".join(lines)
+
+
+
+
+
+
+
+
+
+
+def inspect_local_dataset(
+    folder: str,
+    sample_rows: int = 3,
+) -> ToolResult:
+    """
+    Inspect a local dataset from a folder in the data/ directory.
+    Supports .jsonl and .json files for now.
+    """
+    import json
+    import os
+
+    # Build the path to the folder inside data/
+    folder_path = os.path.join("data", folder)
+
+    if not os.path.exists(folder_path):
+        return {
+            "formatted": f"# Error\nFolder not found: {folder_path}",
+            "totalResults": 0,
+            "resultsShared": 0,
+            "isError": True,
+        }
+
+    # Find all .jsonl and .json files in the folder
+    files = [f for f in os.listdir(folder_path) if f.endswith(".jsonl") or f.endswith(".json")]
+
+    if not files:
+        return {
+            "formatted": f"# Error\nNo .json or .jsonl files found in {folder_path}",
+            "totalResults": 0,
+            "resultsShared": 0,
+            "isError": True,
+        }
+
+    output_parts = []
+    output_parts.append(f"## Files\n" + "\n".join(f"- {f}" for f in files))
+
+    # Load sample rows from the first file found
+    first_file = os.path.join(folder_path, files[0])
+    rows = []
+
+    with open(first_file) as f:
+        # try jsonl first (one json object per line)
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+            if len(rows) >= sample_rows:
+                break
+
+    # if only one row was loaded, the file might be a regular json list instead of jsonl
+    if len(rows) == 1 and isinstance(rows[0], list):
+        rows = rows[0][:sample_rows]
+
+    # Show column names (keys from the first row)
+    if rows:
+        columns = list(rows[0].keys())
+        output_parts.append(f"## Columns\n" + "\n".join(f"- {c}" for c in columns))
+
+    # Show sample rows
+    sample_lines = [f"## Sample Rows ({files[0]})"]
+    for i, row in enumerate(rows[:sample_rows], 1):
+        sample_lines.append(f"**Row {i}:**")
+        for key, val in row.items():
+            val_str = str(val)
+            if len(val_str) > MAX_SAMPLE_VALUE_LEN:
+                val_str = val_str[:MAX_SAMPLE_VALUE_LEN] + "..."
+            sample_lines.append(f"- {key}: {val_str}")
+    output_parts.append("\n".join(sample_lines))
+
+    formatted = f"# Local Dataset: {folder}\n\n" + "\n\n".join(output_parts)
+    return {
+        "formatted": formatted,
+        "totalResults": 1,
+        "resultsShared": 1,
+        "isError": False,
+    }
+
+
+# Tool specification for local dataset inspector
+LOCAL_INSPECT_DATASET_TOOL_SPEC = {
+    "name": "inspect_local_dataset",
+    "description": (
+        "Inspect a local dataset from a folder inside the data/ directory.\n"
+        "Use this instead of hf_inspect_dataset when working with your own datasets.\n"
+        "Shows available files, column names, and sample rows."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "folder": {
+                "type": "string",
+                "description": "Folder name inside data/ (e.g. 'my_dataset' looks in data/my_dataset/)",
+            },
+            "sample_rows": {
+                "type": "integer",
+                "description": "Number of sample rows to show (default: 3)",
+                "default": 3,
+            },
+        },
+        "required": ["folder"],
+    },
+}
+
+
+async def inspect_local_dataset_handler(
+    arguments: dict[str, Any], session=None
+) -> tuple[str, bool]:
+    """Handler for agent tool router"""
+    try:
+        result = inspect_local_dataset(
+            folder=arguments["folder"],
+            sample_rows=min(arguments.get("sample_rows", 3), 10),
+        )
+        return result["formatted"], not result.get("isError", False)
+    except Exception as e:
+        return f"Error inspecting local dataset: {str(e)}", False
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 # Tool specification

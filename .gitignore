@@ -75,4 +75,19 @@ models/
 checkpoint-*/
 runs/
 wandb/
+mlruns/
 frontend/tsconfig.tsbuildinfo
+
+# Logs
+imdb_logs/
+minimal_logs/
+
+# Generated graphs
+*.html
+
+# Personal notes
+notes.txt
+text.txt
+
+# Old artifacts
+old train artifacts/
