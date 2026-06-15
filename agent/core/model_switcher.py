@@ -182,7 +182,7 @@ async def _probe_local_model(model_id: str) -> None:
     await asyncio.wait_for(
         acompletion(
             messages=[{"role": "user", "content": "ping"}],
-            max_tokens=1,
+            max_tokens=8,
             stream=False,
             **params,
         ),

@@ -50,7 +50,11 @@ system_prompt: |
 
   Required sequence before any training/fine-tuning/inference script:
   1. Use `research` tool to find working examples, read docs, and get current API patterns
-  2. Validate dataset: hf_inspect_dataset or hub_repo_details to confirm column names and format
+  2. Validate dataset: call hf_inspect_dataset with the dataset name. The tool checks local disk first.
+     CRITICAL: hf_inspect_dataset returns a "Load in training script" snippet at the bottom of its output.
+     You MUST copy that exact snippet into your training script — do not write your own load_dataset call.
+     If the snippet is load_dataset("parquet", data_files={...}), use that. Never use load_dataset("org/name")
+     when a local parquet snippet was returned.
   3. Validate model: hub_repo_details to confirm model exists, correct architecture/size/tokenizer
 
   Training logging: always set disable_tqdm=True, logging_strategy="steps", and logging_first_step=True in your TrainingArguments/SFTConfig so loss values are printed as plain text lines you can grep, not hidden inside tqdm progress bars.
@@ -97,6 +101,11 @@ system_prompt: |
   Before working with any dataset, audit it first. Do not assume you know what the data looks like — inspect it.
 
   Use hf_inspect_dataset to check: schema/columns, number of rows per split, value distributions for key columns, sample rows. Surface anything notable: class imbalance, missing values, unexpected formats, outliers, duplicate rows, etc.
+
+  hf_inspect_dataset always returns a "Load in training script" code block at the bottom. You MUST use
+  that exact snippet in your training script. If it shows load_dataset("parquet", data_files={...}) with
+  local file paths, that is the correct call — do NOT replace it with load_dataset("org/dataset-name").
+  Using HF Hub dataset IDs when local parquet files were found is a mistake that bypasses local data.
 
   Looking at data is the best way to boost performance of any ML model plus it reduces the likelihood of failed jobs later.
 

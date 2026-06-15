@@ -595,7 +595,7 @@ async def upload_session_dataset(
     request: Request,
     user: dict = Depends(get_current_user),
 ) -> DatasetUploadResponse:
-    """Upload a CSV/JSON dataset file to a private Hub dataset for this session."""
+    """Register a dataset file into LOCAL_DATASET_DIR for this session."""
     file: UploadFile | None = None
     try:
         _reject_oversize_dataset_upload(request)
@@ -613,16 +613,8 @@ async def upload_session_dataset(
                 detail="Approve or reject pending tools before uploading a dataset.",
             )
 
-        hf_token = (
-            resolve_hf_request_token(request, include_env_fallback=False)
-            or _user_hf_token(user)
-            or resolve_hf_request_token(request)
-        )
-        if not hf_token:
-            raise HTTPException(
-                status_code=401,
-                detail="A Hugging Face token is required to upload datasets.",
-            )
+        hf_token = None  # not needed for local storage
+        hf_username = user.get("username") or "local"
 
         form = await request.form(
             max_files=1,
@@ -630,7 +622,6 @@ async def upload_session_dataset(
             max_part_size=MAX_DATASET_UPLOAD_BYTES,
         )
         file = _dataset_upload_file_from_form(form)
-        hf_username = user.get("username") or agent_session.hf_username
         uploaded = await push_dataset_upload_to_hub(
             upload=file,
             session_id=session_id,
@@ -643,27 +634,19 @@ async def upload_session_dataset(
         session_manager._touch(agent_session)
         await session_manager.persist_session_snapshot(agent_session)
         logger.info(
-            "Uploaded dataset file %s to %s for session %s",
+            "Saved dataset file %s to %s for session %s",
             uploaded.filename,
-            uploaded.repo_id,
+            uploaded.hub_url,
             session_id,
         )
         return DatasetUploadResponse(**uploaded.response_payload())
     except HTTPException:
         raise
-    except HfHubHTTPError as e:
-        logger.warning(
-            "Hub rejected dataset upload for session %s: status=%s request_id=%s",
-            session_id,
-            getattr(e.response, "status_code", None),
-            getattr(e, "request_id", None),
-        )
-        raise _dataset_upload_hub_http_exception(e)
     except Exception:
-        logger.exception("Dataset upload failed for session %s", session_id)
+        logger.exception("Dataset registration failed for session %s", session_id)
         raise HTTPException(
             status_code=502,
-            detail="Dataset upload failed. Please try again.",
+            detail="Dataset registration failed. Please try again.",
         )
     finally:
         if file is not None:

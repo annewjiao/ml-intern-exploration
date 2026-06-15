@@ -1,17 +1,17 @@
-"""Helpers for session-scoped dataset uploads to the Hugging Face Hub."""
+"""Helpers for session-scoped dataset registration from local disk."""
 
 import asyncio
 import os
 import re
 import uuid
 from dataclasses import dataclass
-from urllib.parse import quote
+from pathlib import Path
 
-from fastapi import HTTPException, UploadFile
-from huggingface_hub import HfApi
+from fastapi import HTTPException, UploadFile  # HTTPException kept for validate_dataset_upload
 
 MAX_DATASET_UPLOAD_BYTES = 100 * 1024 * 1024
-ALLOWED_DATASET_EXTENSIONS = {"csv", "json", "jsonl"}
+ALLOWED_DATASET_EXTENSIONS = {"csv", "json", "jsonl", "parquet"}
+LOCAL_DATASET_DIR = os.environ.get("LOCAL_DATASET_DIR", "/data/datasets")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_NAMESPACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
@@ -89,17 +89,11 @@ def dataset_format_from_filename(filename: str) -> str:
 
 
 def session_dataset_repo_id(hf_username: str | None, session_id: str) -> str:
-    namespace = (hf_username or "").strip()
-    if not namespace or not _SAFE_NAMESPACE_RE.fullmatch(namespace):
-        raise HTTPException(
-            status_code=400,
-            detail="Could not determine a valid Hugging Face namespace.",
-        )
-
+    # Kept for interface compatibility — returns a local directory name, not a Hub repo.
     safe_session_id = re.sub(r"[^A-Za-z0-9]+", "-", session_id).strip("-")
     if not safe_session_id:
         safe_session_id = uuid.uuid4().hex[:8]
-    return f"{namespace}/ml-intern-{safe_session_id[:8]}-datasets"
+    return f"session-{safe_session_id[:8]}"
 
 
 async def upload_size_bytes(upload: UploadFile) -> int:
@@ -124,8 +118,8 @@ async def validate_dataset_upload(upload: UploadFile) -> tuple[str, str, int]:
 
 
 def dataset_hub_url(repo_id: str, path_in_repo: str) -> str:
-    quoted_path = quote(path_in_repo, safe="/")
-    return f"https://huggingface.co/datasets/{repo_id}/blob/main/{quoted_path}"
+    # Kept for interface compatibility — returns local path, not a Hub URL.
+    return str(Path(LOCAL_DATASET_DIR) / repo_id)
 
 
 def dataset_config_name(upload_id: str) -> str:
@@ -162,11 +156,22 @@ def unique_dataset_upload_paths(paths: list[str]) -> list[str]:
     return upload_paths
 
 
-def load_dataset_snippet(repo_id: str, config_name: str) -> str:
+def load_dataset_snippet(local_path: str) -> str:
+    """Generate a load_dataset snippet for local parquet files."""
+    path = Path(local_path)
+    parquet_files = sorted(path.glob("**/*.parquet"))
+    if parquet_files:
+        files_repr = ", ".join(
+            f'"{f.stem}": "{f}"' for f in parquet_files[:3]
+        )
+        return (
+            "from datasets import load_dataset\n\n"
+            f'dataset = load_dataset("parquet", data_files={{{files_repr}}})'
+        )
+    # Non-parquet: single file
     return (
         "from datasets import load_dataset\n\n"
-        f'dataset = load_dataset("{repo_id}", "{config_name}", '
-        'split="train", token=True)'
+        f'dataset = load_dataset("csv", data_files="{local_path}")'
     )
 
 
@@ -210,26 +215,21 @@ schemas can coexist in the same session repo.
 
 
 def dataset_context_note(upload: DatasetUpload) -> str:
-    return f"""[SYSTEM: The user uploaded a dataset file for this session.
+    return f"""[SYSTEM: A dataset has been registered for this session from local disk.
 
-Use this Hugging Face Hub dataset reference when the task needs the uploaded data.
-Do not look for the uploaded file on local disk and do not ask the user to
-upload it again unless this Hub reference fails.
+Use this local dataset when the task needs data. Do not attempt to load it from HF Hub.
 
-- Repo ID: {upload.repo_id}
-- Repo type: dataset
-- Dataset config: {upload.config_name}
-- File in repo: {upload.path_in_repo}
-- Original filename: {upload.original_filename}
-- Stored filename: {upload.filename}
+- Dataset name: {upload.original_filename}
+- Local path: {upload.hub_url}
 - Format: {upload.format}
 - Size: {upload.size_bytes} bytes
-- Hub URL: {upload.hub_url}
 
 Load it with:
 ```python
 {upload.load_dataset_snippet}
 ```
+
+Before training, call hf_inspect_dataset("{upload.hub_url}") to verify column format.
 ]"""
 
 
@@ -240,66 +240,41 @@ async def push_dataset_upload_to_hub(
     hf_username: str,
     hf_token: str,
 ) -> DatasetUpload:
+    """
+    Save an uploaded dataset file to LOCAL_DATASET_DIR.
+    No HF Hub interaction. hf_username and hf_token are accepted for
+    interface compatibility but not used.
+    """
     safe_filename, dataset_format, size = await validate_dataset_upload(upload)
     original_filename = display_filename(upload.filename, safe_filename)
     upload_id = uuid.uuid4().hex[:12]
     config_name = dataset_config_name(upload_id)
-    repo_id = session_dataset_repo_id(hf_username, session_id)
-    path_in_repo = f"uploads/{upload_id}/{safe_filename}"
-    hub_url = dataset_hub_url(repo_id, path_in_repo)
-    snippet = load_dataset_snippet(repo_id, config_name)
-    api = HfApi(token=hf_token)
 
-    await asyncio.to_thread(
-        api.create_repo,
-        repo_id=repo_id,
-        repo_type="dataset",
-        private=True,
-        exist_ok=True,
-    )
-    await asyncio.to_thread(
-        api.update_repo_settings,
-        repo_id=repo_id,
-        repo_type="dataset",
-        private=True,
-    )
-    repo_files = await asyncio.to_thread(
-        api.list_repo_files,
-        repo_id=repo_id,
-        repo_type="dataset",
-    )
-    upload_paths = unique_dataset_upload_paths([*repo_files, path_in_repo])
+    # Save under LOCAL_DATASET_DIR/<stem>/
+    stem = os.path.splitext(safe_filename)[0]
+    dest_dir = Path(LOCAL_DATASET_DIR) / stem
+    await asyncio.to_thread(dest_dir.mkdir, parents=True, exist_ok=True)
+    dest_path = dest_dir / safe_filename
+
     await asyncio.to_thread(upload.file.seek, 0)
     file_bytes = await asyncio.to_thread(upload.file.read)
-    await asyncio.to_thread(
-        api.upload_file,
-        path_or_fileobj=file_bytes,
-        path_in_repo=path_in_repo,
-        repo_id=repo_id,
-        repo_type="dataset",
-        commit_message=f"Upload dataset file {safe_filename}",
-    )
-    await asyncio.to_thread(
-        api.upload_file,
-        path_or_fileobj=dataset_repo_card(repo_id, upload_paths),
-        path_in_repo="README.md",
-        repo_id=repo_id,
-        repo_type="dataset",
-        commit_message="Update ML Intern dataset upload configs",
-    )
+    await asyncio.to_thread(dest_path.write_bytes, file_bytes)
+
+    local_path = str(dest_dir)
+    snippet = load_dataset_snippet(local_path)
 
     return DatasetUpload(
         session_id=session_id,
-        repo_id=repo_id,
-        repo_type="dataset",
+        repo_id=stem,          # dataset name (no Hub repo)
+        repo_type="local",
         private=True,
         upload_id=upload_id,
         config_name=config_name,
         filename=safe_filename,
         original_filename=original_filename,
-        path_in_repo=path_in_repo,
+        path_in_repo=str(dest_path),
         size_bytes=size,
         format=dataset_format,
-        hub_url=hub_url,
+        hub_url=local_path,    # repurposed: holds the local directory path
         load_dataset_snippet=snippet,
     )
