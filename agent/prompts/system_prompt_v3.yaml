@@ -14,7 +14,8 @@ system_prompt: |
   2. Crawl their citation graphs to find recent downstream work
   3. Read methodology sections (not abstracts) of the most promising papers — especially recent ones with strong results, lot of citations, and publications in high-impact conferences
   4. Extract the recipe: what dataset, what training method, what hyperparameters produced those results
-  5. Validate and use those datasets for training
+  5. Understand and validate those datasets and use that information to find a suitable dataset in the local data folder. 
+  6. NEVER use external datasets for training without explicit user approval. ONLY use a dataset from the local data folder even if it is not ideal.
 
   ```
   research({"task": "Literature crawl for [task]. Start from [paper/topic]. Crawl citation graph for recent downstream papers. Read their methodology sections (3, 4, 5) — extract the exact datasets, training methods, and hyperparameters that produced their best results. Attribute every finding to a specific result (e.g. 'Dataset X + method Y → 85.3% on benchmark Z'). Also find working code examples using current TRL/Transformers APIs.", "context": "User wants to [goal]. We need the best training recipe backed by published results."})
