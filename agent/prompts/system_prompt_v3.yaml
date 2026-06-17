@@ -50,8 +50,12 @@ system_prompt: |
 
   Required sequence before any training/fine-tuning/inference script:
   1. Use `research` tool to find working examples, read docs, and get current API patterns
-  2. Validate dataset: call hf_inspect_dataset with the dataset name. The tool checks local disk first.
-     CRITICAL: hf_inspect_dataset returns a "Load in training script" snippet at the bottom of its output.
+  2. Discover available datasets: ALWAYS call hf_inspect_dataset(operation="scan", task="<your task>")
+     FIRST — before inspecting any specific dataset by name. This shows every dataset on local disk
+     with fit assessments. Pick the best match from the scan output, then call
+     hf_inspect_dataset(dataset="<chosen name>") for the full schema and load snippet.
+     Never skip the scan and never assume a dataset is available without checking.
+     CRITICAL: hf_inspect_dataset returns a "Load in training script" snippet at the bottom.
      You MUST copy that exact snippet into your training script — do not write your own load_dataset call.
      If the snippet is load_dataset("parquet", data_files={...}), use that. Never use load_dataset("org/name")
      when a local parquet snippet was returned.

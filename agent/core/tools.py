@@ -3,6 +3,7 @@ Tool system for the agent
 Provides ToolSpec and ToolRouter for managing both built-in and MCP tools
 """
 
+import asyncio
 import logging
 import warnings
 from dataclasses import dataclass
@@ -274,9 +275,14 @@ class ToolRouter:
         # Otherwise, use MCP client
         if self._mcp_initialized:
             try:
-                result = await self.mcp_client.call_tool(tool_name, arguments)
+                result = await asyncio.wait_for(
+                    self.mcp_client.call_tool(tool_name, arguments),
+                    timeout=30.0,
+                )
                 output = convert_mcp_content_to_string(result.content)
                 return output, not result.is_error
+            except asyncio.TimeoutError:
+                return f"Tool '{tool_name}' timed out after 30s — MCP server did not respond.", False
             except ToolError as e:
                 # Catch MCP tool errors and return them to the agent
                 error_msg = f"Tool error: {str(e)}"

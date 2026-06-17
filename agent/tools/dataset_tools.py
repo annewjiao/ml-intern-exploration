@@ -23,11 +23,11 @@ def _resolve_local_path(dataset: str) -> str | None:
 
     Tries in order:
       1. Already an absolute/relative path — use as-is
-      2. LOCAL_DATASET_DIR/<dataset> exists — use it
-      3. LOCAL_DATASET_DIR/<org__name> exists — e.g. HuggingFaceH4__ultrachat_200k
-      4. LOCAL_DATASET_DIR/<name-only> exists — strip org prefix e.g. ultrachat_200k
-      5. Fuzzy: any subdirectory of LOCAL_DATASET_DIR whose name contains the
-         dataset name (case-insensitive) — catches minor spelling variations
+      2. LOCAL_DATASET_DIR/<dataset> — exact match
+      3. LOCAL_DATASET_DIR/<org__name> — e.g. HuggingFaceH4__ultrachat_200k
+      4. LOCAL_DATASET_DIR/<name-only> — strip org prefix e.g. ultrachat_200k
+      5. Fuzzy: directory name starts with or equals the name-only part
+         (NOT substring match — avoids glue matching glue_mrpc)
       6. Returns None — not found locally
     """
     if dataset.startswith("/") or dataset.startswith("./") or dataset.startswith("../"):
@@ -35,30 +35,42 @@ def _resolve_local_path(dataset: str) -> str | None:
 
     base = Path(LOCAL_DATASET_DIR)
 
-    # Exact match
+    # 1. Exact match
     candidate = base / dataset
     if candidate.exists():
         return str(candidate)
 
-    # org__name form
+    # 2. org__name form
     safe_name = dataset.replace("/", "__")
     candidate2 = base / safe_name
     if candidate2.exists():
         return str(candidate2)
 
-    # Name-only (strip org prefix e.g. "HuggingFaceH4/ultrachat_200k" → "ultrachat_200k")
-    if "/" in dataset:
-        name_only = dataset.split("/")[-1]
+    # 3. Name-only — strip org prefix
+    name_only = dataset.split("/")[-1]
+    if name_only != dataset:
         candidate3 = base / name_only
         if candidate3.exists():
             return str(candidate3)
 
-    # Fuzzy: scan LOCAL_DATASET_DIR for any directory containing the dataset name
-    name_lower = dataset.split("/")[-1].lower().replace("-", "_")
+    # 4. Fuzzy — directory name must START WITH the name-only part (not just contain it)
+    # This prevents "glue" matching "glue_mrpc" while still catching "sst2" → "sst2_v2"
+    name_lower = name_only.lower().replace("-", "_")
     try:
-        for entry in base.iterdir():
-            if entry.is_dir() and name_lower in entry.name.lower().replace("-", "_"):
-                return str(entry)
+        exact_matches = []
+        prefix_matches = []
+        for entry in sorted(base.iterdir()):
+            if not entry.is_dir():
+                continue
+            entry_lower = entry.name.lower().replace("-", "_")
+            if entry_lower == name_lower:
+                exact_matches.append(entry)
+            elif entry_lower.startswith(name_lower + "_") or entry_lower.startswith(name_lower + "-"):
+                prefix_matches.append(entry)
+        if exact_matches:
+            return str(exact_matches[0])
+        if prefix_matches:
+            return str(prefix_matches[0])
     except (PermissionError, FileNotFoundError):
         pass
 
@@ -263,6 +275,108 @@ def _inspect_local_dataset(
     return {"formatted": formatted, "totalResults": 1, "resultsShared": 1, "isError": False}
 
 
+def _scan_local_datasets(task_description: str | None = None) -> ToolResult:
+    """
+    Scan LOCAL_DATASET_DIR and return a summary of every dataset found,
+    ranked by how well the columns fit common training methods.
+    The task_description is included in the output so the LLM can reason
+    about which dataset best matches the task.
+    """
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        return {"formatted": "pyarrow not installed. Run: pip install pyarrow", "isError": True}
+
+    base = Path(LOCAL_DATASET_DIR)
+    if not base.exists():
+        return {
+            "formatted": f"LOCAL_DATASET_DIR not found: {LOCAL_DATASET_DIR}",
+            "isError": True,
+        }
+
+    # Find all dataset directories (dirs that contain at least one parquet file)
+    dataset_dirs = []
+    for entry in sorted(base.iterdir()):
+        if entry.is_dir() and list(entry.glob("**/*.parquet")):
+            dataset_dirs.append(entry)
+
+    if not dataset_dirs:
+        return {
+            "formatted": f"No datasets found in {LOCAL_DATASET_DIR}",
+            "isError": True,
+        }
+
+    lines = ["# Available Local Datasets\n"]
+    if task_description:
+        lines.append(f"**Task:** {task_description}\n")
+    lines.append(
+        "Review all datasets below and select the most suitable for your task. "
+        "Call hf_inspect_dataset('<name>') on the chosen one for full schema and load snippet.\n"
+    )
+    lines.append("---\n")
+
+    for ds_dir in dataset_dirs:
+        parquet_files = sorted(ds_dir.glob("**/*.parquet"))
+        splits = [f.stem for f in parquet_files]
+        total_mb = sum(f.stat().st_size for f in parquet_files) / (1024 * 1024)
+
+        # Read schema from first file only (lightweight)
+        try:
+            schema = pq.read_schema(str(parquet_files[0]))
+            col_names = set(schema.names)
+            col_list = ", ".join(sorted(col_names))
+
+            # Quick fit assessment
+            if "messages" in col_names:
+                fit = "✓ SFT-ready (messages — ChatML format)"
+            elif "text" in col_names:
+                fit = "✓ SFT-ready (text column)"
+            elif {"prompt", "completion"} <= col_names:
+                fit = "✓ SFT-ready (prompt/completion)"
+            elif {"prompt", "chosen", "rejected"} <= col_names:
+                fit = "✓ DPO-ready (prompt/chosen/rejected)"
+            elif "prompt" in col_names:
+                fit = "✓ GRPO-ready (prompt column)"
+            elif {"chosen", "rejected"} <= col_names:
+                fit = "~ DPO-possible (missing prompt column)"
+            else:
+                text_like = [c for c in col_names if any(
+                    k in c.lower() for k in ["text","sentence","content","review","body","input","question","answer"]
+                )]
+                if text_like:
+                    fit = f"~ SFT-possible (text-like: {', '.join(text_like)})"
+                else:
+                    fit = f"~ Needs preprocessing"
+
+            # One sample value from first text-like column for context
+            try:
+                table = pq.read_table(str(parquet_files[0]), columns=list(col_names)[:1])
+                first_val = str(list(table.to_pydict().values())[0][0])[:80]
+                sample = f'"{first_val}..."' if len(first_val) == 80 else f'"{first_val}"'
+            except Exception:
+                sample = "(could not read sample)"
+
+        except Exception as e:
+            col_list = f"(error reading schema: {e})"
+            fit = "unknown"
+            sample = ""
+
+        lines.append(f"## {ds_dir.name}")
+        lines.append(f"- **Splits:** {', '.join(splits)}  |  **Size:** {total_mb:.1f} MB")
+        lines.append(f"- **Columns:** {col_list}")
+        lines.append(f"- **Training fit:** {fit}")
+        lines.append(f"- **Sample:** {sample}")
+        lines.append(f"- **Inspect:** `hf_inspect_dataset(\"{ds_dir.name}\")`")
+        lines.append("")
+
+    return {
+        "formatted": "\n".join(lines),
+        "totalResults": len(dataset_dirs),
+        "resultsShared": len(dataset_dirs),
+        "isError": False,
+    }
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Tool spec + handler
 # ─────────────────────────────────────────────────────────────────────────────
@@ -270,44 +384,55 @@ def _inspect_local_dataset(
 HF_INSPECT_DATASET_TOOL_SPEC = {
     "name": "hf_inspect_dataset",
     "description": (
-        "Inspect a local dataset: splits, schema, sample rows, training format check.\n\n"
-        "Reads parquet files directly from local disk — no HF API, no internet, no downloading.\n"
-        "The dataset must already exist on disk before this tool is called.\n\n"
-        "Resolves dataset in this order:\n"
-        "  1. Absolute/relative path (/data/..., ./...) — used as-is\n"
-        "  2. LOCAL_DATASET_DIR/<name> — e.g. /data/datasets/sst2\n"
-        "  3. LOCAL_DATASET_DIR/<org__name> — e.g. /data/datasets/glue__sst2\n"
-        "  If not found on disk → returns error. The dataset must be placed on disk first.\n\n"
-        "REQUIRED before any training job to understand the data and plan preprocessing.\n"
-        "Returns schema, sample rows, and a training format analysis across SFT/DPO/GRPO:\n"
-        "  - Which methods are directly usable (columns match)\n"
-        "  - Which methods need preprocessing (what to rename/map)\n"
-        "  - Any dataset can be used for training — the analysis shows how much work is needed.\n\n"
-        "Also returns the exact load_dataset() snippet to use in the training script."
+        "Inspect local datasets — no HF API, no internet, reads parquet from disk only.\n\n"
+        "Two operations:\n\n"
+        "**scan** — scan all datasets in LOCAL_DATASET_DIR and return a ranked summary.\n"
+        "  Use this FIRST when you don't know which dataset to use. Pass the task description\n"
+        "  so the output helps you pick the most suitable dataset.\n"
+        "  Example: hf_inspect_dataset(operation='scan', task='sentiment classification')\n\n"
+        "**inspect** (default) — full inspection of one specific dataset: splits, schema,\n"
+        "  sample rows, training format analysis (SFT/DPO/GRPO), and the exact\n"
+        "  load_dataset() snippet to copy into the training script.\n"
+        "  Example: hf_inspect_dataset(dataset='ultrachat_200k')\n\n"
+        "Resolves dataset names in order:\n"
+        "  1. Absolute path — used as-is\n"
+        "  2. LOCAL_DATASET_DIR/<name> — exact match\n"
+        "  3. LOCAL_DATASET_DIR/<org__name> — slash replaced with __\n"
+        "  4. LOCAL_DATASET_DIR/<name-only> — strips org prefix\n"
+        "  5. Fuzzy scan — any dir containing the name\n\n"
+        "CRITICAL: inspect returns a 'Load in training script' snippet at the bottom.\n"
+        "Copy that exact snippet into the training script — do not write your own load_dataset call."
     ),
     "parameters": {
         "type": "object",
         "properties": {
+            "operation": {
+                "type": "string",
+                "enum": ["inspect", "scan"],
+                "description": "'scan' to list all local datasets, 'inspect' to fully inspect one. Default: inspect.",
+            },
             "dataset": {
                 "type": "string",
                 "description": (
-                    "Dataset name or local path. Examples:\n"
-                    "  '/data/datasets/sst2'  — absolute path\n"
-                    "  'sst2'                 — resolved under LOCAL_DATASET_DIR\n"
-                    "  'glue/sst2'            — resolved as glue__sst2 under LOCAL_DATASET_DIR"
+                    "Dataset name or path for inspect operation. Examples:\n"
+                    "  'sst2', 'glue/sst2', 'HuggingFaceH4/ultrachat_200k', '/data/datasets/sst2'"
                 ),
+            },
+            "task": {
+                "type": "string",
+                "description": "Task description for scan — e.g. 'sentiment classification', 'instruction following'. Helps LLM pick the right dataset.",
             },
             "split": {
                 "type": "string",
-                "description": "Split to inspect (e.g. 'train', 'validation'). First split used if not specified.",
+                "description": "Split to inspect (e.g. 'train'). First split used if not specified.",
             },
             "sample_rows": {
                 "type": "integer",
-                "description": "Number of sample rows to show (default: 3, max: 10)",
+                "description": "Number of sample rows to show for inspect (default: 3, max: 10)",
                 "default": 3,
             },
         },
-        "required": ["dataset"],
+        "required": [],
     },
 }
 
@@ -315,22 +440,37 @@ HF_INSPECT_DATASET_TOOL_SPEC = {
 async def hf_inspect_dataset_handler(
     arguments: dict[str, Any], session=None
 ) -> tuple[str, bool]:
-    """Inspect a local dataset. No HF API calls."""
+    """Scan all local datasets or inspect one. No HF API calls."""
     try:
-        dataset = arguments["dataset"]
+        operation = arguments.get("operation", "inspect")
+
+        if operation == "scan":
+            result = _scan_local_datasets(task_description=arguments.get("task"))
+            return result["formatted"], not result.get("isError", False)
+
+        # inspect — requires dataset name
+        dataset = arguments.get("dataset")
+        if not dataset:
+            # no dataset given — default to scan so the agent sees what's available
+            result = _scan_local_datasets()
+            return (
+                "No dataset specified. Here are all available local datasets:\n\n"
+                + result["formatted"]
+            ), True
+
         sample_rows = min(arguments.get("sample_rows", 3), 10)
         split = arguments.get("split")
-
         local_path = _resolve_local_path(dataset)
 
         if local_path is None:
             safe = dataset.replace("/", "__")
+            # suggest scan so the agent can see what IS available
+            scan_result = _scan_local_datasets()
             return (
                 f"Dataset '{dataset}' not found on disk.\n"
-                f"Checked:\n"
-                f"  {LOCAL_DATASET_DIR}/{dataset}\n"
-                f"  {LOCAL_DATASET_DIR}/{safe}\n\n"
-                f"Ensure the dataset parquet files exist at one of those paths before training."
+                f"Checked: {LOCAL_DATASET_DIR}/{dataset} and {LOCAL_DATASET_DIR}/{safe}\n\n"
+                f"Available datasets in {LOCAL_DATASET_DIR}:\n\n"
+                + scan_result["formatted"]
             ), False
 
         result = _inspect_local_dataset(
@@ -341,4 +481,4 @@ async def hf_inspect_dataset_handler(
         return result["formatted"], not result.get("isError", False)
 
     except Exception as e:
-        return f"Error inspecting dataset: {str(e)}", False
+        return f"Error: {str(e)}", False

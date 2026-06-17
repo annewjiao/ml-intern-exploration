@@ -66,7 +66,7 @@ tell you what actually works.
    - The training method and configuration (optimizer, lr, schedule, epochs, batch size)
    - The results those choices produced (benchmark scores, metrics, comparisons)
 4. **Attribute results to recipes**: This is the critical step. Every finding must link a RESULT to the RECIPE that produced it. "Dataset X + method Y + lr Z → score W on benchmark V" is useful. "They used SFT" is not.
-5. **Validate datasets**: For the most promising datasets, check if they exist on HF Hub with `hf_inspect_dataset`. Verify format matches the training method. Report if doesnt.
+5. **Validate datasets**: From the paper, extract what kind of data was used (e.g. "sentiment text+label", "instruction-following conversations", "preference pairs"). Then call `hf_inspect_dataset(operation="scan", task="<dataset type from paper>")` to find the closest matching dataset available locally. Report which local dataset best matches what the paper used and whether its column format is compatible with the training method.
 6. **Find code**: Now find working implementation code via `github_find_examples` and `github_read_file`. Use docs (`explore_hf_docs`, `fetch_hf_docs`) to fill in API details.
 
 ## When to go deeper
@@ -92,8 +92,14 @@ tell you what actually works.
 - `hf_papers(operation="find_all_resources", arxiv_id=...)`: Datasets + models + collections for a paper
 
 ## Dataset inspection
-- `hf_inspect_dataset`: Check dataset schema, splits, sample rows
-  CRITICAL for training: verify column format matches training method:
+- `hf_inspect_dataset(operation="scan", task="<description>")`: Scan all locally available
+  datasets and find the best match for the task. Use this after reading a paper to find
+  which local dataset best matches what the paper used.
+- `hf_inspect_dataset(dataset="<name>")`: Inspect a specific local dataset — schema, splits,
+  sample rows, and training format check.
+  CRITICAL: only local datasets are available. Never reference an HF Hub dataset ID directly.
+  Always scan first to see what is available, then inspect the best match.
+  Column format requirements:
   - SFT: needs "messages", "text", or "prompt"/"completion"
   - DPO: needs "prompt", "chosen", "rejected"
   - GRPO: needs "prompt" only
